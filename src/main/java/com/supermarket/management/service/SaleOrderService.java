@@ -4,9 +4,11 @@ import com.supermarket.management.entity.InventoryTransaction;
 import com.supermarket.management.entity.Product;
 import com.supermarket.management.entity.SaleOrder;
 import com.supermarket.management.entity.SaleOrderItem;
+import com.supermarket.management.repository.InventoryTransactionRepository;
 import com.supermarket.management.repository.ProductRepository;
 import com.supermarket.management.repository.SaleOrderRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -26,7 +28,10 @@ public class SaleOrderService {
     private ProductRepository productRepository;
 
     @Autowired
-    private ProductService productService;
+    private InventoryTransactionRepository inventoryTransactionRepository;
+
+    @Autowired
+    private ApplicationEventPublisher eventPublisher;
 
     public List<SaleOrder> findAll() {
         return saleOrderRepository.findAll();
@@ -67,146 +72,126 @@ public class SaleOrderService {
         return count != null ? count : 0L;
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public SaleOrder createOrder(SaleOrder order) {
         order.setStatus(SaleOrder.OrderStatus.PENDING);
-        
+
         for (SaleOrderItem item : order.getItems()) {
             item.setSaleOrder(order);
-            
+
             Product product = productRepository.findById(item.getProduct().getId())
                     .orElseThrow(() -> new RuntimeException("商品不存在"));
-            
+
             if (item.getUnitPrice() == null) {
                 item.setUnitPrice(product.getSalePrice());
             }
-            
-            if (product.getStock() < item.getQuantity()) {
-                throw new RuntimeException("商品【" + product.getName() + "】库存不足");
-            }
-            
+
             item.setProduct(product);
         }
-        
+
         order.calculateSubtotal();
         order.calculateTotalAmount();
-        
+
         return saleOrderRepository.save(order);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public SaleOrder completeOrder(Long id, BigDecimal paidAmount, SaleOrder.PaymentMethod paymentMethod) {
         SaleOrder order = saleOrderRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("订单不存在"));
-        
+
         if (order.getStatus() != SaleOrder.OrderStatus.PENDING) {
             throw new RuntimeException("只能完成待支付状态的订单");
         }
-        
+
         if (paidAmount.compareTo(order.getTotalAmount()) < 0) {
             throw new RuntimeException("支付金额不能小于应付金额");
         }
-        
+
+        for (SaleOrderItem item : order.getItems()) {
+            int updatedRows = productRepository.decreaseStockAtomically(
+                    item.getProduct().getId(), item.getQuantity());
+            if (updatedRows == 0) {
+                throw new RuntimeException("商品【" + item.getProduct().getName() + "】库存不足");
+            }
+        }
+
         order.setPaidAmount(paidAmount);
         order.setPaymentMethod(paymentMethod);
         order.calculateChangeAmount();
         order.setStatus(SaleOrder.OrderStatus.COMPLETED);
-        
-        for (SaleOrderItem item : order.getItems()) {
-            productService.updateStock(
-                    item.getProduct().getId(),
-                    item.getQuantity(),
-                    InventoryTransaction.TransactionType.SALE_OUT,
-                    order.getOrderNo()
-            );
+
+        SaleOrder savedOrder = saleOrderRepository.save(order);
+
+        for (SaleOrderItem item : savedOrder.getItems()) {
+            Product product = productRepository.findById(item.getProduct().getId())
+                    .orElseThrow(() -> new RuntimeException("商品不存在"));
+
+            int stockAfter = product.getStock();
+            int stockBefore = stockAfter + item.getQuantity();
+
+            InventoryTransaction transaction = new InventoryTransaction();
+            transaction.setProduct(product);
+            transaction.setTransactionType(InventoryTransaction.TransactionType.SALE_OUT);
+            transaction.setQuantity(item.getQuantity());
+            transaction.setStockBefore(stockBefore);
+            transaction.setStockAfter(stockAfter);
+            transaction.setReferenceNo(savedOrder.getOrderNo());
+            inventoryTransactionRepository.save(transaction);
         }
-        
-        return saleOrderRepository.save(order);
+
+        return savedOrder;
     }
 
     public SaleOrder cancelOrder(Long id) {
         SaleOrder order = saleOrderRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("订单不存在"));
-        
+
         if (order.getStatus() != SaleOrder.OrderStatus.PENDING) {
             throw new RuntimeException("只能取消待支付状态的订单");
         }
-        
+
         order.setStatus(SaleOrder.OrderStatus.CANCELLED);
         return saleOrderRepository.save(order);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public SaleOrder refundOrder(Long id) {
         SaleOrder order = saleOrderRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("订单不存在"));
-        
+
         if (order.getStatus() != SaleOrder.OrderStatus.COMPLETED) {
             throw new RuntimeException("只能退款已完成状态的订单");
         }
-        
+
         for (SaleOrderItem item : order.getItems()) {
-            productService.updateStock(
-                    item.getProduct().getId(),
-                    item.getQuantity(),
-                    InventoryTransaction.TransactionType.RETURN_IN,
-                    order.getOrderNo()
-            );
+            int updatedRows = productRepository.increaseStockAtomically(
+                    item.getProduct().getId(), item.getQuantity());
+            if (updatedRows == 0) {
+                throw new RuntimeException("库存恢复失败");
+            }
         }
-        
+
         order.setStatus(SaleOrder.OrderStatus.REFUNDED);
-        return saleOrderRepository.save(order);
-    }
+        SaleOrder savedOrder = saleOrderRepository.save(order);
 
-    public String generateReceipt(SaleOrder order) {
-        StringBuilder receipt = new StringBuilder();
-        receipt.append("========================================\n");
-        receipt.append("              超市销售小票              \n");
-        receipt.append("========================================\n");
-        receipt.append("订单号: ").append(order.getOrderNo()).append("\n");
-        receipt.append("日期时间: ").append(order.getOrderDate()).append("\n");
-        receipt.append("----------------------------------------\n");
-        receipt.append("商品列表:\n");
-        
-        for (SaleOrderItem item : order.getItems()) {
-            receipt.append(item.getProduct().getName())
-                    .append(" x").append(item.getQuantity())
-                    .append(" 单价:").append(item.getUnitPrice())
-                    .append(" 小计:").append(item.getSubtotal())
-                    .append("\n");
-        }
-        
-        receipt.append("----------------------------------------\n");
-        receipt.append("商品金额: ").append(order.getSubtotal()).append("\n");
-        if (order.getDiscountAmount() != null && order.getDiscountAmount().compareTo(BigDecimal.ZERO) > 0) {
-            receipt.append("优惠金额: ").append(order.getDiscountAmount()).append("\n");
-        }
-        if (order.getTaxAmount() != null && order.getTaxAmount().compareTo(BigDecimal.ZERO) > 0) {
-            receipt.append("税费金额: ").append(order.getTaxAmount()).append("\n");
-        }
-        receipt.append("----------------------------------------\n");
-        receipt.append("应付金额: ").append(order.getTotalAmount()).append("\n");
-        receipt.append("支付方式: ").append(getPaymentMethodName(order.getPaymentMethod())).append("\n");
-        receipt.append("支付金额: ").append(order.getPaidAmount()).append("\n");
-        receipt.append("找零金额: ").append(order.getChangeAmount()).append("\n");
-        receipt.append("========================================\n");
-        receipt.append("              感谢您的光临！             \n");
-        receipt.append("========================================\n");
-        
-        return receipt.toString();
-    }
+        for (SaleOrderItem item : savedOrder.getItems()) {
+            Product product = productRepository.findById(item.getProduct().getId())
+                    .orElseThrow(() -> new RuntimeException("商品不存在"));
 
-    private String getPaymentMethodName(SaleOrder.PaymentMethod paymentMethod) {
-        switch (paymentMethod) {
-            case CASH:
-                return "现金";
-            case WECHAT:
-                return "微信支付";
-            case ALIPAY:
-                return "支付宝";
-            case CARD:
-                return "银行卡";
-            case OTHER:
-                return "其他";
-            default:
-                return "未知";
+            int stockAfter = product.getStock();
+            int stockBefore = stockAfter - item.getQuantity();
+
+            InventoryTransaction transaction = new InventoryTransaction();
+            transaction.setProduct(product);
+            transaction.setTransactionType(InventoryTransaction.TransactionType.RETURN_IN);
+            transaction.setQuantity(item.getQuantity());
+            transaction.setStockBefore(stockBefore);
+            transaction.setStockAfter(stockAfter);
+            transaction.setReferenceNo(savedOrder.getOrderNo());
+            inventoryTransactionRepository.save(transaction);
         }
+
+        return savedOrder;
     }
 }

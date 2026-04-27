@@ -2,6 +2,7 @@ package com.supermarket.management.controller;
 
 import com.supermarket.management.entity.SaleOrder;
 import com.supermarket.management.service.SaleOrderService;
+import com.supermarket.management.util.ReceiptGenerator;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
@@ -123,7 +124,7 @@ public class SaleOrderController {
     @GetMapping("/{id}/receipt")
     public ResponseEntity<String> getReceipt(@PathVariable Long id) {
         return saleOrderService.findById(id)
-                .map(order -> ResponseEntity.ok(saleOrderService.generateReceipt(order)))
+                .map(order -> ResponseEntity.ok(ReceiptGenerator.generateTextReceipt(order)))
                 .orElse(ResponseEntity.notFound().build());
     }
 }

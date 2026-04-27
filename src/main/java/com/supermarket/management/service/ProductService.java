@@ -84,34 +84,40 @@ public class ProductService {
         productRepository.deleteById(id);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public void updateStock(Long productId, int quantity, InventoryTransaction.TransactionType transactionType, String referenceNo) {
         Product product = productRepository.findById(productId)
                 .orElseThrow(() -> new RuntimeException("商品不存在"));
         
         int stockBefore = product.getStock();
         int stockAfter;
-        
+        int updatedRows;
+
         switch (transactionType) {
             case PURCHASE_IN:
             case RETURN_IN:
             case ADJUSTMENT_IN:
             case CHECK_IN:
+                updatedRows = productRepository.increaseStockAtomically(productId, quantity);
+                if (updatedRows == 0) {
+                    throw new RuntimeException("库存更新失败");
+                }
                 stockAfter = stockBefore + quantity;
                 break;
             case SALE_OUT:
             case ADJUSTMENT_OUT:
             case CHECK_OUT:
-                if (stockBefore < quantity) {
-                    throw new RuntimeException("库存不足");
+                updatedRows = productRepository.decreaseStockAtomically(productId, quantity);
+                if (updatedRows == 0) {
+                    throw new RuntimeException("商品【" + product.getName() + "】库存不足");
                 }
                 stockAfter = stockBefore - quantity;
                 break;
             default:
                 throw new RuntimeException("不支持的交易类型");
         }
-        
+
         product.setStock(stockAfter);
-        productRepository.save(product);
         
         InventoryTransaction transaction = new InventoryTransaction();
         transaction.setProduct(product);
@@ -123,6 +129,14 @@ public class ProductService {
         inventoryTransactionRepository.save(transaction);
         
         checkAndCreateInventoryAlert(product);
+    }
+
+    public int decreaseStockAtomically(Long productId, int quantity) {
+        return productRepository.decreaseStockAtomically(productId, quantity);
+    }
+
+    public int increaseStockAtomically(Long productId, int quantity) {
+        return productRepository.increaseStockAtomically(productId, quantity);
     }
 
     private void checkAndCreateInventoryAlert(Product product) {
